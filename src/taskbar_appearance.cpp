@@ -354,8 +354,9 @@ bool NeedsMotionFrame() {
            state.region.MotionPending() || state.motionRetryUntil;
 }
 
-void RestoreIcons();
+void RestoreIcons(bool keepCanvas = false);
 void RecoverPinnedLayout();
+void QueueMotion(ULONGLONG now);
 
 bool CanvasLost() {
     return state.layer.CanvasOpen() && (!state.layer.CanvasIntact() ||
@@ -540,7 +541,7 @@ void PauseMotion() {
     state.motionRetryUntil = 0;
 }
 
-void RestoreIcons() {
+void RestoreIcons(bool keepCanvas) {
     if (state.suspendedPins) state.layer.HoldPresentation(true);
     PauseMotion();
     state.appsMotion = {};
@@ -556,8 +557,11 @@ void RestoreIcons() {
     const bool moved = previous != appearance::IconOffsets{} || !slices.apps.slices.empty() || !slices.notification.slices.empty();
     state.apps.wave.Clear();
     state.notification.wave.Clear();
+    const bool animateClip = keepCanvas && state.layer.CanvasOpen() && !CanvasLost();
     const bool finishingRegion = state.region.MotionPending();
-    if (!(moved ? MoveIcons({}, false) == IconWrite::applied : state.region.FinishMotion())) {
+    const bool restored = moved ? MoveIcons({}, animateClip) == IconWrite::applied
+                                : animateClip || state.region.FinishMotion();
+    if (!restored) {
         state.apps.Move({}, state.layout.dpi);
         state.notification.Move({}, state.layout.dpi);
         state.offsets = {};
@@ -566,7 +570,8 @@ void RestoreIcons() {
         ++state.layoutGeneration;
     }
     const bool hadCanvas = state.layer.CanvasOpen();
-    CloseMotionCanvas();
+    if (!animateClip || !restored || !state.region.OwnsCurrent()) CloseMotionCanvas();
+    else if (state.region.MotionPending()) QueueMotion(GetTickCount64());
     if (moved || hadCanvas || finishingRegion) ScheduleLayout();
 }
 
@@ -597,11 +602,12 @@ bool PrepareCrossAxisTarget(LONG wanted, LONG& target) {
     const LONG extent = appearance::AxisSize(layout.bounds, axis) - thickness;
     if (open && std::abs(target) <= extent) return true;
     if (!target || !state.region.OwnsCurrent()) return false;
-    // Grow the backing surface as needed instead of reserving an entire
-    // monitor for one wheel step. The monitor edges are the travel limits.
     const LONG headroom = MulDiv(24, layout.dpi, 96);
     const LONG initial = MulDiv(116, layout.dpi, 96);
-    const LONG travel = std::min(room, std::max({initial, extent * 2, std::abs(target) + headroom}));
+    // A side-docked XAML island can miss frames while its surface resizes.
+    // Prepare enough room for the full travel once, then only move the clips.
+    const LONG travel = layout.Axis() == MotionAxis::vertical ? room :
+        std::min(room, std::max({initial, extent * 2, std::abs(target) + headroom}));
     const double size = thickness * 96.0 / layout.dpi;
     if ((!open && (!state.apps.SetThickness(size, axis, atStart) ||
                    !state.notification.SetThickness(size, axis, atStart))) ||
@@ -616,6 +622,14 @@ bool PrepareCrossAxisTarget(LONG wanted, LONG& target) {
     }
     ++state.layoutGeneration;
     return true;
+}
+
+void PrepareSideDockCanvas() {
+    const auto& layout = state.layout;
+    if (layout.Axis() != MotionAxis::vertical || state.layer.CanvasOpen() ||
+        !state.region.Installed() || !state.apps.frame.get() || !state.notification.frame.get()) return;
+    LONG target = 0;
+    if (PrepareCrossAxisTarget(layout.dock.left == layout.monitor.left ? 1 : -1, target)) FollowPopups();
 }
 
 RECT StartDisplayBounds() {
@@ -874,14 +888,6 @@ void StepMotion() {
     if (!NeedsMotionFrame()) {
         for (const auto group : iconGroups) {
             if (!Motion(group).Dragging()) Frame(group).wave.Clear();
-        }
-        if (state.layer.CanvasOpen() && state.layout.Axis() == MotionAxis::vertical &&
-            state.offsets == appearance::IconOffsets{} &&
-            !state.appsMotion.Dragging() && !state.notificationMotion.Dragging()) {
-            // Explorer anchors a side-dock flyout to the edge of its HWND.
-            // Retire the widened canvas once both groups have returned.
-            CloseMotionCanvas();
-            FollowPopups();
         }
         ScheduleLayout();
     }
@@ -1526,10 +1532,15 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
         const auto iconInk = static_cast<appearance::Ink>((lp >> appearance::iconInkShift) & appearance::inkMask);
         if (ink >= 1 && ink <= 3 && layer <= appearance::LayerMode::suspended &&
             iconInk <= appearance::Ink::black && WatchHost(host)) {
+            // Cropping the window before observing its brush elements would
+            // leave opaque blocks behind the icons.
+            if (!state.connected) {
+                if (layer != appearance::LayerMode::suspended) StartConnection();
+                return 0;
+            }
             ReadWheelAxis();
             ReadMotionSettings();
             SetAppearance(true, static_cast<appearance::Ink>(ink - 1), layer, iconInk);
-            if (state.enabled) StartConnection();
         } else if (!lp && host == state.host) {
             SetAppearance(false);
             StopWatchingHost();
@@ -1542,7 +1553,7 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
     }
     if (message == resetIcons) {
         if (reinterpret_cast<HWND>(wp) == state.host) {
-            RestoreIcons();
+            RestoreIcons(state.layout.Axis() == MotionAxis::vertical);
             FinishPinRecovery();
         }
         return 0;
@@ -1607,9 +1618,16 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
     }
     if (message == setupFinished) {
         state.connecting = false;
+        const bool wasConnected = state.connected;
         state.connected = state.connected || SUCCEEDED(static_cast<HRESULT>(wp)) ||
             !state.themeRoots.empty() || !state.backgrounds.empty();
-        SetPropW(window, L"FullWinTB.XamlStatus", reinterpret_cast<HANDLE>(state.connected ? 1 : wp));
+        SetPropW(window, appearance::xamlStatusProperty, reinterpret_cast<HANDLE>(state.connected ? 1 : wp));
+        if (state.host) {
+            const auto requested = reinterpret_cast<LPARAM>(GetPropW(state.host, appearance::requestedMode));
+            if (!wasConnected && state.connected && requested > 1)
+                PostMessageW(window, update, reinterpret_cast<WPARAM>(state.host), requested - 1);
+            PostMessageW(state.host, appearance::connectionChanged, 0, 0);
+        }
         return 0;
     }
     if (message == hostExited) {
@@ -1658,7 +1676,9 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
                 UpdateLatches();
                 FollowPopups();
             }
+            const bool hadRegion = state.region.Installed();
             settling = state.region.Update(state.layout, state.offsets);
+            if (!hadRegion && !settling) PrepareSideDockCanvas();
             if (AwaitingReturn()) QueueMotion(GetTickCount64());
         }
         if (settling || dirty)

@@ -1,6 +1,7 @@
 #include "overlay.h"
 #include "tray.h"
 #include "appearance.h"
+#include "legacy_instance.h"
 
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -10,6 +11,18 @@ namespace {
 using fullwintb::appearance::hostClass;
 // Share the lock with the previous name so two releases cannot own the taskbar.
 constexpr wchar_t instanceName[] = L"Global\\AuraBar_SingleInstance";
+
+bool ShowRunningMenu() {
+    const HWND window = FindWindowW(hostClass, nullptr);
+    if (!window) return false;
+    POINT anchor{};
+    GetCursorPos(&anchor);
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    if (process) AllowSetForegroundWindow(process);
+    return PostMessageW(window, fullwintb::Tray::message,
+                        MAKEWPARAM(anchor.x, anchor.y), WM_CONTEXTMENU) != FALSE;
+}
 
 class Application {
 public:
@@ -63,10 +76,13 @@ private:
         }
         switch (msg) {
         case fullwintb::Tray::message:
-            if (LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == NIN_SELECT ||
-                LOWORD(lp) == NIN_KEYSELECT) {
+            if (!trayMenuOpen_ && (LOWORD(lp) == WM_CONTEXTMENU || LOWORD(lp) == NIN_SELECT ||
+                                 LOWORD(lp) == NIN_KEYSELECT)) {
                 const POINT anchor{GET_X_LPARAM(wp), GET_Y_LPARAM(wp)};
-                Command(window, tray_.ShowMenu(anchor));
+                trayMenuOpen_ = true;
+                const auto command = tray_.ShowMenu(anchor);
+                trayMenuOpen_ = false;
+                Command(window, command);
             }
             return 0;
         case WM_HOTKEY:
@@ -77,6 +93,11 @@ private:
             return 0;
         case fullwintb::Overlay::appBarMessage:
             overlay_.OnAppBar(wp);
+            return 0;
+        case fullwintb::appearance::connectionChanged:
+            if (fullwintb::appearance::ReadConnection() == fullwintb::appearance::Connection::ready)
+                overlay_.Refresh(true);
+            tray_.RefreshAppearanceStatus();
             return 0;
         case WM_WTSSESSION_CHANGE:
             if (wp == WTS_SESSION_LOCK) overlay_.SessionLocked();
@@ -157,16 +178,28 @@ private:
     fullwintb::Tray tray_;
     UINT taskbarCreated_ = 0;
     bool sessionNotification_ = false;
+    bool trayMenuOpen_ = false;
 };
 
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const HANDLE single = CreateMutexW(nullptr, FALSE, instanceName);
-    if (!single) return 1;
-    const bool exists = GetLastError() == ERROR_ALREADY_EXISTS;
-    const int result = exists ? 0 : Application{}.Run(instance);
-    CloseHandle(single);
-    return result;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const HANDLE single = CreateMutexW(nullptr, FALSE, instanceName);
+        if (!single) return 1;
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            const int result = Application{}.Run(instance);
+            CloseHandle(single);
+            return result;
+        }
+        CloseHandle(single);
+        if (ShowRunningMenu()) return 0;
+        if (attempt || !fullwintb::CloseLegacyAuraBar(instanceName)) break;
+    }
+    const auto message = fullwintb::Localized(fullwintb::Tray::LoadLanguage(),
+        L"另一个任务栏实例仍在启动或退出。请稍后再双击 FullWinTB。",
+        L"Another taskbar instance is still starting or closing. Try opening FullWinTB again in a moment.");
+    MessageBoxW(nullptr, message, L"FullWinTB", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    return 0;
 }

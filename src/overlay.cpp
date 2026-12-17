@@ -536,6 +536,10 @@ void Overlay::OnTimer(WPARAM timer) {
         resumeQueued_ = false;
         const auto now = GetTickCount64();
         if (session_.Resume(now)) {
+            if (appearance::ReadConnection() != appearance::Connection::ready) {
+                primaryLayer_ = appearance::LayerMode::native;
+                UpdateAppearance();
+            }
             Refresh(true);
         } else if (session_.Settling()) {
             resumeQueued_ = SetTimer(host_, resumeTimer, std::max<UINT>(USER_TIMER_MINIMUM, session_.Delay(now)), nullptr) != 0;
@@ -543,13 +547,16 @@ void Overlay::OnTimer(WPARAM timer) {
         return;
     }
     if (!session_.Active()) return;
+    if (timer == updateTimer) queuedDelay_ = 0;
+    if (timer == inkTimer) inkDue_ = 0;
+    // Leave the native work area and window order in place until the taskbar
+    // component has connected to XAML.
+    if (appearance::ReadConnection() != appearance::Connection::ready) return;
     if (timer == inkTimer) {
-        inkDue_ = 0;
         SampleInk();
         return;
     }
     if (timer == updateTimer) {
-        queuedDelay_ = 0;
         if (topologyDirty_) {
             topologyDirty_ = false;
             ReadTaskbars();

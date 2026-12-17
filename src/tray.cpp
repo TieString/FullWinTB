@@ -48,7 +48,7 @@ void Tray::Start(HWND owner) {
         ReadSetting(L"MagnetFeel", RRF_RT_REG_QWORD, motion))
         motion_ = appearance::UnpackMotionSettings(motion);
     if (IsSecondOption(L"ReturnStyle")) returnStyle_ = appearance::ReturnStyle::simple;
-    if (IsSecondOption(L"Language")) language_ = UiLanguage::english;
+    language_ = LoadLanguage();
     const HMODULE module = GetModuleHandleW(nullptr);
     const UINT dpi = GetDpiForWindow(owner);
     const int iconWidth = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
@@ -84,17 +84,27 @@ void Tray::Recreate() {
 }
 
 void Tray::UpdateTip() {
-    icon_.hIcon = enabled_ ? enabledIcon_ : disabledIcon_;
+    const auto connection = enabled_ ? appearance::ReadConnection() : appearance::Connection::pending;
+    const bool applied = enabled_ && connection == appearance::Connection::ready;
+    icon_.hIcon = applied ? enabledIcon_ : disabledIcon_;
     if (!icon_.hIcon) icon_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wchar_t key[64]{};
     if (hotkeyId_) KeyLabel(hotkey_, key);
     else wcscpy_s(key, Localized(language_, L"快捷键不可用", L"Shortcut unavailable"));
-    swprintf_s(icon_.szTip, L"FullWinTB %ls · %ls", enabled_
-        ? Localized(language_, L"已启用", L"enabled") : Localized(language_, L"已禁用", L"disabled"), key);
+    const wchar_t* status = Localized(language_, L"已禁用", L"disabled");
+    if (applied) status = Localized(language_, L"已启用", L"enabled");
+    else if (enabled_ && connection == appearance::Connection::failed)
+        status = Localized(language_, L"任务栏未连接", L"taskbar connection failed");
+    else if (enabled_) status = Localized(language_, L"正在连接任务栏", L"connecting to taskbar");
+    swprintf_s(icon_.szTip, L"FullWinTB %ls · %ls", status, key);
 }
 
 void Tray::SetEnabled(bool enabled) {
     enabled_ = enabled;
+    RefreshAppearanceStatus();
+}
+
+void Tray::RefreshAppearanceStatus() {
     UpdateTip();
     Shell_NotifyIconW(NIM_MODIFY, &icon_);
 }
@@ -107,6 +117,10 @@ void Tray::SetWindowIcon(HWND window) const {
 bool Tray::EnableOnLaunch() {
     DWORD enabled = 0;
     return !ReadSetting(L"Enabled", RRF_RT_REG_DWORD, enabled) || enabled != 0;
+}
+
+UiLanguage Tray::LoadLanguage() {
+    return IsSecondOption(L"Language") ? UiLanguage::english : UiLanguage::chinese;
 }
 
 void Tray::SaveEnabled() const {

@@ -20,8 +20,10 @@ public:
     void Stop();
     void Recreate();
     void SetEnabled(bool enabled);
+    void RefreshAppearanceStatus();
     void SetWindowIcon(HWND window) const;
     static bool EnableOnLaunch();
+    static UiLanguage LoadLanguage();
     void SaveEnabled() const;
     void SetInk(appearance::Ink ink);
     void SetWheelAxis(appearance::MotionAxis axis);

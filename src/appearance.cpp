@@ -4,6 +4,16 @@
 
 namespace fullwintb::appearance {
 
+Connection ReadConnection() {
+    const HWND control = FindWindowExW(HWND_MESSAGE, nullptr, controlClass, nullptr);
+    const HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!control || !bar || GetWindowThreadProcessId(control, nullptr) != GetWindowThreadProcessId(bar, nullptr))
+        return Connection::pending;
+    const auto status = reinterpret_cast<UINT_PTR>(GetPropW(control, xamlStatusProperty));
+    if (status == 1) return Connection::ready;
+    return status ? Connection::failed : Connection::pending;
+}
+
 void RefreshLayout(HWND host) {
     static const UINT message = RegisterWindowMessageW(layoutMessage);
     if (const HWND control = FindWindowExW(HWND_MESSAGE, nullptr, controlClass, nullptr))

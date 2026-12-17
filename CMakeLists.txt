@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
-project(FullWinTB VERSION 0.1.2 LANGUAGES CXX RC)
+project(FullWinTB VERSION 0.1.4 LANGUAGES CXX RC)
 # Use the existing Explorer component for updates confined to the EXE.
-set(FULLWINTB_APPEARANCE_VERSION 0.1.10)
+set(FULLWINTB_APPEARANCE_VERSION 0.1.14)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,7 +64,7 @@ add_custom_command(OUTPUT "${embedded_rc}"
     VERBATIM)
 
 add_executable(FullWinTB WIN32 src/main.cpp src/overlay.cpp src/work_area.cpp src/tray.cpp
-    src/appearance.cpp src/embedded_component.cpp src/ink_sampling.cpp src/motion_dialog.cpp
+    src/appearance.cpp src/embedded_component.cpp src/ink_sampling.cpp src/motion_dialog.cpp src/legacy_instance.cpp
     src/fullwintb.rc "${embedded_rc}")
 fullwintb_native(FullWinTB)
 target_include_directories(FullWinTB PRIVATE "${webview2_native}/include")

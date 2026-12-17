@@ -14,6 +14,8 @@ inline constexpr wchar_t resetIconsMessage[] = L"FullWinTB.TaskbarAppearance.Res
 inline constexpr wchar_t motionAxisMessage[] = L"FullWinTB.TaskbarAppearance.MotionAxis.v" FULLWINTB_APPEARANCE_VERSION_WIDE;
 inline constexpr wchar_t motionSettingsMessage[] = L"FullWinTB.TaskbarAppearance.MotionSettings.v" FULLWINTB_APPEARANCE_VERSION_WIDE;
 inline constexpr wchar_t hostClass[] = L"FullWinTB.Window";
+inline constexpr UINT connectionChanged = WM_APP + 3;
+inline constexpr wchar_t xamlStatusProperty[] = L"FullWinTB.XamlStatus";
 inline constexpr wchar_t requestedMode[] = L"FullWinTB.RequestedAppearance";
 inline constexpr wchar_t requestedMotionAxis[] = L"FullWinTB.RequestedMotionAxis";
 inline constexpr wchar_t requestedReturnStyle[] = L"FullWinTB.RequestedReturnStyle";
@@ -36,6 +38,7 @@ inline constexpr UINT iconInkShift = 8;
 enum class Ink : UINT { system, white, black, automatic };
 enum class LayerMode : UINT { native, floating, covered, suspended };
 enum class MotionAxis : UINT { horizontal, vertical };
+enum class Connection { pending, ready, failed };
 
 inline constexpr MotionAxis OtherAxis(MotionAxis axis) {
     return axis == MotionAxis::horizontal ? MotionAxis::vertical : MotionAxis::horizontal;
@@ -95,6 +98,7 @@ inline std::uint64_t ReadMotionPacket(HWND host) {
 
 void Update(HWND host, bool enabled, Ink ink, LayerMode layer = LayerMode::native,
             Ink iconInk = Ink::system);
+Connection ReadConnection();
 void RefreshLayout(HWND host);
 void RefreshLatchOrder(HWND host);
 void ResetIcons(HWND host);

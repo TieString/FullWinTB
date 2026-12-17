@@ -22,6 +22,10 @@ struct IconOffsets {
     IconOffset notification;
     IconOffset& For(IconGroup group) { return group == IconGroup::apps ? apps : notification; }
     IconOffset For(IconGroup group) const { return group == IconGroup::apps ? apps : notification; }
+    IconOffset NotificationTranslation(bool inheritsApps) const {
+        if (!inheritsApps) return notification;
+        return {notification.x - apps.x, notification.y - apps.y};
+    }
     bool operator==(const IconOffsets&) const = default;
 };
 

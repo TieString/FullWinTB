@@ -89,6 +89,7 @@ TaskbarLayout Measure(HWND bar, IconOffset offset) {
     if (FAILED(automation->CreateCacheRequest(cache.put())) ||
         FAILED(cache->AddProperty(UIA_ControlTypePropertyId)) ||
         FAILED(cache->AddProperty(UIA_AutomationIdPropertyId)) ||
+        FAILED(cache->AddProperty(UIA_ClassNamePropertyId)) ||
         FAILED(cache->AddProperty(UIA_BoundingRectanglePropertyId))) return {};
     winrt::com_ptr<IUIAutomationCondition> any;
     if (FAILED(automation->CreateTrueCondition(any.put()))) return {};
@@ -114,13 +115,22 @@ TaskbarLayout Measure(HWND bar, IconOffset offset) {
         if (!Overlaps(bounds, result.dock) || AxisStart(bounds, axis) >= AxisStart(result.notification, axis) ||
             AxisEnd(bounds, axis) > AxisEnd(result.dock, axis)) continue;
         if (type != UIA_ButtonControlTypeId && type != UIA_SplitButtonControlTypeId) continue;
+        // UI Automation can expose the tray's buttons under TaskbarFrame as peers of the apps.
+        BSTR classText = nullptr;
+        item->get_CachedClassName(&classText);
+        const bool trayClass = classText && std::wstring_view(classText, SysStringLen(classText)).starts_with(L"SystemTray.");
+        SysFreeString(classText);
+        if (trayClass) continue;
         BSTR idText = nullptr;
         if (SUCCEEDED(item->get_CachedAutomationId(&idText)) && idText) {
-            if (std::wstring_view(idText, SysStringLen(idText)) == L"StartButton") {
+            const auto buttonId = std::wstring_view(idText, SysStringLen(idText));
+            const bool trayId = buttonId == L"SystemTrayIcon" || buttonId == L"NotifyItemIcon";
+            if (buttonId == L"StartButton") {
                 foundStart = !hasNativeStart || Near(AxisStart(bounds, axis), AxisStart(nativeStart, axis), 12);
                 result.startButton = bounds;
             }
             SysFreeString(idText);
+            if (trayId) continue;
         }
         result.buttons.push_back(bounds);
     }

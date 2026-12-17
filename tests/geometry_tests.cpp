@@ -634,6 +634,14 @@ int main(int argc, char** argv) {
     layout.notification = RECT{1783, 1516, 2560, 1600};
     layout.dpi = 168;
     layout.startButton = {940, 1516, 1020, 1600};
+    using appearance::IconOffset;
+    using appearance::IconOffsets;
+    check(IconOffsets{{0, -220}, {}}.NotificationTranslation(true) == IconOffset{0, 220},
+          "a nested tray cancels the app frame's vertical move");
+    const IconOffsets separateTargets{{-112, -220}, {-36, -80}};
+    check(separateTargets.NotificationTranslation(true) == IconOffset{76, 140} &&
+          separateTargets.NotificationTranslation(false) == separateTargets.notification,
+          "tray translation follows its own screen target in both native hierarchies");
     check(TaskbarRegion::Fits(layout, {{-112, 0}, {}}), "the tray can stay put as the app strip moves");
     const auto horizontal = TaskbarRegion::Travel(layout);
     check(horizontal.Project({{}, {-40, 0}}) == appearance::IconOffsets{{}, {-40, 0}},

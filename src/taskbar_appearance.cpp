@@ -248,6 +248,7 @@ struct AppearanceState {
     std::uint64_t motionPacket = 0;
     IconFrame apps;
     IconFrame notification;
+    bool notificationInsideApps = false;
     appearance::IconMotion appsMotion;
     appearance::IconMotion notificationMotion;
     appearance::IconWheelGesture wheelGesture;
@@ -441,10 +442,11 @@ enum class IconWrite { applied, retry, failed };
 IconWrite MoveIcons(appearance::IconOffsets next, bool animated, bool positionChanged = true) {
     const auto previous = state.offsets;
     const auto& layout = state.layout;
+    const bool nested = state.notificationInsideApps;
+    const bool trayChanged = next.NotificationTranslation(nested) != previous.NotificationTranslation(nested);
     const auto apply = [&](appearance::IconOffsets offsets, bool planned) {
         const bool apps = next.apps == previous.apps || state.apps.Move(offsets.apps, layout.dpi);
-        const bool tray = next.notification == previous.notification ||
-                          state.notification.Move(offsets.notification, layout.dpi);
+        const bool tray = !trayChanged || state.notification.Move(offsets.NotificationTranslation(nested), layout.dpi);
         const bool buttons = state.apps.wave.Apply(offsets.apps, layout.dpi, planned);
         const bool icons = state.notification.wave.Apply(offsets.notification, layout.dpi, planned);
         return apps && tray && buttons && icons;
@@ -1108,11 +1110,21 @@ void HandleLatch(appearance::IconGroup group, appearance::LatchGesture gesture, 
     QueueMotion(now);
 }
 
+bool WithinVisual(const xaml::DependencyObject& element, const xaml::DependencyObject& ancestor) {
+    if (!ancestor) return false;
+    for (auto node = element; node; node = xaml::Media::VisualTreeHelper::GetParent(node)) {
+        if (node == ancestor) return true;
+    }
+    return false;
+}
+
 void ScrollIcons(appearance::IconGroup group, const xaml::Input::PointerRoutedEventArgs& args) noexcept try {
     if (state.layerMode != appearance::LayerMode::floating || args.Handled()) return;
     const auto wheel = args.GetCurrentPoint(nullptr).Properties();
     if (wheel.IsHorizontalMouseWheel()) return;
     const bool notification = group == appearance::IconGroup::notification;
+    if (!notification && state.notificationInsideApps &&
+        WithinVisual(args.OriginalSource().try_as<xaml::DependencyObject>(), state.notification.frame.get())) return;
     const auto now = GetTickCount64();
     POINT cursor{};
     const bool track = GetPhysicalCursorPos(&cursor);
@@ -1252,6 +1264,16 @@ void WatchGrip(IconFrame& icons, appearance::IconGroup group, bool active) {
 
 void WatchLayout(bool attached = true) {
     const auto frame = state.apps.frame.get();
+    if (attached) {
+        // Some Explorer layouts place the notification frame inside the app frame.
+        // The motion model and clip use screen offsets, so cancel the inherited shift here.
+        const bool nested = WithinVisual(state.notification.frame.get(), frame);
+        if (nested != state.notificationInsideApps) {
+            state.notificationInsideApps = nested;
+            if (state.offsets.apps &&
+                !state.notification.Move(state.offsets.NotificationTranslation(nested), state.layout.dpi)) RestoreIcons();
+        }
+    }
     const bool active = attached && state.enabled && !state.highContrast;
     if (active && frame && !state.layoutChanged) {
         state.layoutChanged = frame.LayoutUpdated([](const auto&, const auto&) { ScheduleLayout(); });

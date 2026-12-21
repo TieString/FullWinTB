@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
 project(FullWinTB VERSION 0.1.5 LANGUAGES CXX RC)
 # Use the existing Explorer component for updates confined to the EXE.
-set(FULLWINTB_APPEARANCE_VERSION 0.1.19)
+set(FULLWINTB_APPEARANCE_VERSION 0.1.20)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -36,7 +36,7 @@ endfunction()
 add_library(FullWinTBAppearance SHARED src/taskbar_appearance.cpp src/taskbar_region.cpp
     src/taskbar_layout.cpp src/taskbar_layer.cpp src/taskbar_latch.cpp src/taskbar_preview.cpp
     src/taskbar_overflow.cpp src/taskbar_wave.cpp src/taskbar_start.cpp src/taskbar_pin_input.cpp
-    src/taskbar_icon_ink.cpp src/sticker_atlas.rc)
+    src/taskbar_icon_ink.cpp src/taskbar_text_ink.cpp src/sticker_atlas.rc)
 set_source_files_properties(src/sticker_atlas.rc PROPERTIES OBJECT_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sticker_atlas.bin")
 fullwintb_native(FullWinTBAppearance)

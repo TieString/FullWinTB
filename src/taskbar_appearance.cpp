@@ -16,6 +16,7 @@
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include "taskbar_icon_ink.h"
+#include "taskbar_text_ink.h"
 #include "taskbar_overflow.h"
 #include "taskbar_pin_input.h"
 #include "taskbar_preview.h"
@@ -91,45 +92,8 @@ struct Background {
     }
 };
 
-struct ThemeRoot {
-    InstanceHandle handle;
-    winrt::weak_ref<xaml::FrameworkElement> element;
-    winrt::Windows::Foundation::IInspectable originalLocal{nullptr};
-    xaml::ElementTheme original = xaml::ElementTheme::Default;
-    std::optional<xaml::ElementTheme> applied;
-
-    void Apply(appearance::Ink ink) {
-        const auto current = element.get();
-        if (!current) return;
-        const auto property = xaml::FrameworkElement::RequestedThemeProperty();
-        if (ink != appearance::Ink::system) {
-            const auto theme = ink == appearance::Ink::white
-                ? xaml::ElementTheme::Dark : xaml::ElementTheme::Light;
-            if (current.RequestedTheme() == theme) return;
-            if (!applied) {
-                originalLocal = current.ReadLocalValue(property);
-                original = current.RequestedTheme();
-            }
-            current.RequestedTheme(theme);
-            applied = theme;
-        } else if (applied) {
-            if (current.RequestedTheme() == *applied) {
-                try {
-                    if (originalLocal == xaml::DependencyProperty::UnsetValue())
-                        current.ClearValue(property);
-                    else
-                        current.SetValue(property, originalLocal);
-                } catch (const winrt::hresult_error&) {
-                    current.RequestedTheme(original);
-                }
-            }
-            applied.reset();
-            originalLocal = nullptr;
-        }
-    }
-};
-
 struct IconFrame {
+    InstanceHandle handle = 0;
     winrt::weak_ref<xaml::FrameworkElement> frame;
     winrt::event_token wheel{};
     appearance::XamlTranslation translation;
@@ -241,7 +205,6 @@ struct AppearanceState {
     bool layoutMeasuring = false;
     bool layoutDirty = false;
     unsigned layoutGeneration = 0;
-    appearance::Ink ink = appearance::Ink::system;
     appearance::LayerMode layerMode = appearance::LayerMode::native;
     MotionAxis wheelAxis = MotionAxis::horizontal;
     appearance::MotionProfile motionProfile;
@@ -274,10 +237,10 @@ struct AppearanceState {
     appearance::TaskbarLayout layout;
     winrt::event_token layoutChanged{};
     appearance::TaskbarIconInk iconInk;
+    appearance::TaskbarTextInk textInk;
     fullwintb::appearance::TaskbarRegion region;
     fullwintb::appearance::TaskbarLayer layer;
     std::vector<Background> backgrounds;
-    std::vector<ThemeRoot> themeRoots;
 };
 
 AppearanceState state;
@@ -1393,7 +1356,10 @@ void SetAppearance(bool enabled, appearance::Ink ink = appearance::Ink::system,
         return;
     }
 
-    state.ink = ink;
+    // A new thumbnail inherits the owning frame's theme. Restrict ink to
+    // foreground glyphs even when the user selects a fixed text color.
+    state.textInk.SetInk(active ? (iconInk == appearance::Ink::system ? ink : iconInk) : appearance::Ink::system,
+                         active ? ink : appearance::Ink::system);
     const bool tintIcons = active && layer == appearance::LayerMode::floating;
     state.iconInk.SetInk(tintIcons ? iconInk : appearance::Ink::system,
                          tintIcons ? ink : appearance::Ink::system);
@@ -1412,13 +1378,6 @@ void SetAppearance(bool enabled, appearance::Ink ink = appearance::Ink::system,
     state.layer.Update(bar, layer, state.control);
     SetPropW(state.control, L"FullWinTB.AppliedInk",
              reinterpret_cast<HANDLE>(1 + static_cast<ULONG_PTR>(active ? ink : appearance::Ink::system)));
-    for (auto& root : state.themeRoots) {
-        try {
-            root.Apply(active ? ink : appearance::Ink::system);
-        } catch (const winrt::hresult_error&) {
-            // Explorer may have just replaced this theme root.
-        }
-    }
     const bool transparent = TransparentBackgroundEnabled();
     for (auto& background : state.backgrounds) {
         try {
@@ -1564,7 +1523,8 @@ DWORD WINAPI ConnectToXaml(void* context) {
 void StartConnection() {
     // Explorer can deliver usable visual callbacks even if a diagnostics
     // endpoint reports an error during setup. Use the live subscription.
-    if (state.connecting || state.connected || !state.themeRoots.empty() || !state.backgrounds.empty()) return;
+    if (state.connecting || state.connected || state.apps.handle || state.notification.handle ||
+        !state.backgrounds.empty()) return;
     state.connecting = true;
     if (const HANDLE thread = CreateThread(nullptr, 0, ConnectToXaml, state.control, 0, nullptr))
         CloseHandle(thread);
@@ -1675,7 +1635,7 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
         state.connecting = false;
         const bool wasConnected = state.connected;
         state.connected = state.connected || SUCCEEDED(static_cast<HRESULT>(wp)) ||
-            !state.themeRoots.empty() || !state.backgrounds.empty();
+            state.apps.handle || state.notification.handle || !state.backgrounds.empty();
         SetPropW(window, appearance::xamlStatusProperty, reinterpret_cast<HANDLE>(state.connected ? 1 : wp));
         if (state.host) {
             const auto requested = reinterpret_cast<LPARAM>(GetPropW(state.host, appearance::requestedMode));
@@ -1754,6 +1714,32 @@ xaml::FrameworkElement TaskbarFrame(const xaml::UIElement& window) {
     return nullptr;
 }
 
+bool IsTaskbarGlyph(std::wstring_view type) {
+    return type == L"Windows.UI.Xaml.Controls.TextBlock" || type == L"Windows.UI.Xaml.Controls.FontIcon" ||
+           type == L"Windows.UI.Xaml.Controls.SymbolIcon" || type == L"Windows.UI.Xaml.Controls.PathIcon";
+}
+
+std::optional<appearance::IconGroup> GlyphGroup(const xaml::FrameworkElement& glyph) {
+    using xaml::Media::VisualTreeHelper;
+    bool appLabel = false;
+    for (auto node = VisualTreeHelper::GetParent(glyph); node; node = VisualTreeHelper::GetParent(node)) {
+        const auto type = winrt::get_class_name(node);
+        if (type == L"SystemTray.SystemTrayFrame") return appearance::IconGroup::notification;
+        if (type == L"Taskbar.TaskbarFrame") {
+            if (appLabel) return appearance::IconGroup::apps;
+            break;
+        }
+        // A glyph can have an internal TextBlock. Only paint its outer icon.
+        if (IsTaskbarGlyph(type) || type == L"Taskbar.FlyoutFrame" ||
+            type == L"SystemTray.NotificationAreaOverflow" ||
+            type == L"Windows.UI.Xaml.Controls.Primitives.Popup" ||
+            type == L"Windows.UI.Xaml.Controls.ToolTip" ||
+            std::wstring_view(type).find(L"Badge") != std::wstring_view::npos) break;
+        if (type == L"Taskbar.TaskListButton" || type == L"Taskbar.TaskListLabeledButton") appLabel = true;
+    }
+    return std::nullopt;
+}
+
 bool IsTaskbarAppIcon(const xaml::Controls::Image& image) {
     const auto panel = xaml::Media::VisualTreeHelper::GetParent(image).try_as<xaml::FrameworkElement>();
     if (!panel || panel.Name() != L"IconPanel") return false;
@@ -1803,8 +1789,15 @@ struct VisualObserver : winrt::implements<VisualObserver, IVisualTreeServiceCall
                         state.iconInk.Track(element.Handle, appearance::IconGroup::notification, image);
                 }
             }
+        } else if (mutation == Add && IsTaskbarGlyph(type)) {
+            winrt::com_ptr<::IInspectable> inspectable;
+            if (SUCCEEDED(diagnostics_->GetIInspectableFromHandle(element.Handle, inspectable.put()))) {
+                if (const auto glyph = inspectable.try_as<xaml::FrameworkElement>())
+                    if (const auto group = GlyphGroup(glyph)) state.textInk.Track(element.Handle, *group, glyph);
+            }
         } else if (mutation == Remove) {
             state.iconInk.Forget(element.Handle);
+            state.textInk.Forget(element.Handle);
         }
         if (mutation == Add && element.Name && std::wstring_view(element.Name) == L"OverflowRootGrid") {
             winrt::com_ptr<::IInspectable> inspectable;
@@ -1821,15 +1814,11 @@ struct VisualObserver : winrt::implements<VisualObserver, IVisualTreeServiceCall
             winrt::com_ptr<::IInspectable> inspectable;
             if (SUCCEEDED(diagnostics_->GetIInspectableFromHandle(element.Handle, inspectable.put()))) {
                 if (const auto frame = inspectable.try_as<xaml::FrameworkElement>()) {
-                    const auto existing = std::find_if(state.themeRoots.begin(), state.themeRoots.end(),
-                        [&](const ThemeRoot& root) { return root.handle == element.Handle; });
-                    if (existing == state.themeRoots.end()) {
-                        state.themeRoots.push_back(ThemeRoot{element.Handle, winrt::make_weak(frame)});
-                        if (state.enabled && !state.highContrast) state.themeRoots.back().Apply(state.ink);
-                    }
                     const bool apps = type == L"Taskbar.TaskbarFrame";
                     auto& icons = apps ? state.apps : state.notification;
+                    if (icons.frame.get() == frame) icons.handle = element.Handle;
                     if (!icons.frame.get()) {
+                        icons.handle = element.Handle;
                         icons.frame = winrt::make_weak(frame);
                         if (apps) state.layoutChanged = {};
                         icons.wheel = {};
@@ -1848,23 +1837,17 @@ struct VisualObserver : winrt::implements<VisualObserver, IVisualTreeServiceCall
                 WatchFill(removed, false);
                 removed.Apply(false);
             }
-            auto& roots = state.themeRoots;
-            const auto root = std::find_if(roots.begin(), roots.end(),
-                [&](const ThemeRoot& item) { return item.handle == element.Handle; });
-            if (root != roots.end()) {
-                ThemeRoot removed = std::move(*root);
-                roots.erase(root);
-                const auto frame = removed.element.get();
-                if (frame && (frame == state.apps.frame.get() || frame == state.notification.frame.get())) {
-                    RestoreIcons();
-                    WatchLayout(false);
-                    if (frame == state.apps.frame.get()) state.apps.frame = {};
-                    if (frame == state.notification.frame.get()) state.notification.frame = {};
-                    state.region.Reset();
-                    ++state.layoutGeneration;
-                    WatchLayout();
-                }
-                removed.Apply(appearance::Ink::system);
+            for (const auto group : iconGroups) {
+                auto& icons = Frame(group);
+                if (!icons.handle || icons.handle != element.Handle) continue;
+                RestoreIcons();
+                WatchLayout(false);
+                icons.frame = {};
+                icons.handle = 0;
+                state.region.Reset();
+                ++state.layoutGeneration;
+                WatchLayout();
+                break;
             }
         } else if (mutation == Add && element.Name && element.Type &&
                    (std::wstring_view(element.Name) == L"BackgroundFill" ||

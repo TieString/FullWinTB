@@ -269,6 +269,63 @@ def taskbar_points():
         return {}
 
 
+def check_thumbnail_theme(tray, host, main, peer, control, check):
+    """Reopen the same preview over a constant background after every ink change."""
+    point = taskbar_points().get("peer-one")
+    if not point or root_at(*point) != tray:
+        check("Preview fixture is on the taskbar", False)
+        return
+    x, _ = point
+    _, top, _, _ = dock_bounds(tray)
+    scale = user.GetDpiForWindow(w.HWND(tray)) / 96
+    cursor = w.POINT()
+    user.GetCursorPos(c.byref(cursor))
+    frame = []
+
+    def hover(px, py):
+        left, upper, width, height = (user.GetSystemMetrics(index) for index in (76, 77, 78, 79))
+        user.mouse_event(0xC001, ((px - left) * 65536 + 32768) // width,
+                         ((py - upper) * 65536 + 32768) // height, 0, 0)
+
+    def is_target(y):
+        color = desktop_pixel(x, y)
+        # The test window is magenta, including inside its live thumbnail.
+        return (color & 255) > 195 and (color >> 8 & 255) < 90 and 140 < (color >> 16) < 210
+
+    try:
+        user.PostMessageW(peer, 0x8001, 0xB137DE, 0)
+        user.PostMessageW(main, 0x8001, 0x808080, 0)
+        for ink in (0, 1, 2, 0):
+            if user.GetForegroundWindow() != main or desktop_locked():
+                raise RuntimeError("Lost focus during the preview test")
+            hover(x, top - round(360 * scale))
+            time.sleep(.8)
+            user.PostMessageW(host, 0x111, 204 + ink, 0)
+            if not wait_for(lambda: user.GetPropW(control, "FullWinTB.AppliedInk") == ink + 1):
+                check("Taskbar ink applied", False, ink)
+                return
+            time.sleep(.3)
+            hover(*point)
+            time.sleep(1.2)
+            # Locate the top of the content and measure its title strip. A
+            # preview left open across changes would miss the inheritance bug.
+            step = max(1, round(4 * scale))
+            rows = [y for y in range(top - round(215 * scale), top, step) if is_target(y)]
+            if len(rows) < 8:
+                check("Visible native thumbnail for the test window", False, ink)
+                return
+            y = rows[0] - round(13 * scale)
+            samples = [desktop_pixel(x + round(dx * scale), y) & 255 for dx in range(-24, 25, 3)]
+            frame.append(sorted(samples)[len(samples) // 2])
+        check("Thumbnail frame keeps the system palette across ink changes",
+              max(frame) - min(frame) <= 20, frame)
+    finally:
+        user.SetCursorPos(cursor.x, cursor.y)
+        user.PostMessageW(peer, 0x8001, 0x111111, 0)
+        user.PostMessageW(host, 0x111, 204, 0)
+        time.sleep(.6)
+
+
 def click_taskbar(tray, point, right=False):
     if not point or root_at(*point) != tray:
         return False
@@ -628,6 +685,8 @@ def run(args):
             check_horizontal_movement(tray, host, check)
         if args.vertical:
             check_vertical_movement(tray, host, main, check)
+        if getattr(args, "thumbnail_theme", False):
+            check_thumbnail_theme(tray, host, main, peers[0], control, check)
 
         rebar = user.FindWindowExW(tray, None, "ReBarWindow32", None)
         notification = user.FindWindowExW(tray, None, "TrayNotifyWnd", None)
@@ -897,6 +956,7 @@ if __name__ == "__main__":
     parser.add_argument("--messengers", action="store_true")
     parser.add_argument("--horizontal", action="store_true")
     parser.add_argument("--vertical", action="store_true")
+    parser.add_argument("--thumbnail-theme", action="store_true")
     args = parser.parse_args()
     if args.fixture:
         fixture(args.fixture)

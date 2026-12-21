@@ -9,6 +9,7 @@
 #include "../src/taskbar_layer.h"
 #include "../src/taskbar_latch.h"
 #include "../src/taskbar_region.h"
+#include "../src/thumbnail_clip.h"
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -176,9 +177,22 @@ bool MovingClipRoundTrip(bool sideways) {
             !hit(125, 22) && hit(380, 22);
         layout.bounds = orient({60, 0, 460, 144});
         const auto& bounds = layout.bounds;
-        const bool movedDiagonally = SetWindowPos(bar, nullptr, bounds.left, bounds.top,
+        const IconOffsets beforeResize{offset(60, 0), {}};
+        const auto unchangedDock = [&] {
+            return GetWindowRgn(bar, actual) != ERROR && hit(180, 122) && !hit(198, 122) && hit(380, 122) &&
+                   !hit(180, 22) && !hit(380, 22);
+        };
+        auto original = layout;
+        original.bounds = dock;
+        const bool rollback = !region.StageExpansion(orient({60, 110, 460, 144})) &&
+            region.StageExpansion(bounds) && unchangedDock() && region.Rebase(original, beforeResize) &&
+            GetWindowRgn(bar, actual) != ERROR && hit(180, 22) && hit(380, 22) && !hit(180, 122);
+        // Check the interval between resizing the parent and updating the XAML
+        // bridge. The old mask must never be exposed at the new window origin.
+        const bool movedDiagonally = rollback && region.StageExpansion(bounds) &&
+            SetWindowPos(bar, nullptr, bounds.left, bounds.top,
             bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE) &&
-            region.Rebase(layout, {offset(60, 0), {}}) &&
+            unchangedDock() && region.Rebase(layout, beforeResize) &&
             region.Place(layout, {offset(-60, -60), offset(-28, 0)}, true) && region.FinishMotion() &&
             GetWindowRgn(bar, actual) != ERROR && hit(57, 62) && !hit(80, 62) && !hit(57, 122) && hit(263, 122);
         region.Reset();
@@ -233,6 +247,51 @@ bool StickerKeepsGripClickable() {
     return passed;
 }
 
+bool ThumbnailClipRoundTrip() {
+    const auto island = CreateWindowExW(0, L"Static", L"", WS_POPUP, 0, 0, 2560, 1600,
+                                        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!island) return false;
+    const RECT native{1516, 1214, 1867, 1516};
+    const auto install = [&](const RECT& bounds) {
+        const auto rgn = CreateRectRgnIndirect(&bounds);
+        if (!rgn) return false;
+        if (SetWindowRgn(island, rgn, FALSE)) return true;
+        DeleteObject(rgn);
+        return false;
+    };
+    const auto matches = [&](const RECT& expected) {
+        const auto rgn = CreateRectRgn(0, 0, 0, 0);
+        RECT found{};
+        const bool ok = rgn && GetWindowRgn(island, rgn) == SIMPLEREGION &&
+                        GetRgnBox(rgn, &found) != ERROR && SameRect(found, expected);
+        if (rgn) DeleteObject(rgn);
+        return ok;
+    };
+    appearance::ThumbnailClip clip;
+    bool passed = install(native) && !appearance::ThumbnailClip::CanBind(island, native);
+    ShowWindow(island, SW_SHOWNOACTIVATE);
+    passed &= appearance::ThumbnailClip::CanBind(island, native);
+    for (LONG dy : {-70L, -126L, -126L, -294L, -518L}) {
+        clip.Move(island, native, 0, dy);
+        auto expected = native;
+        OffsetRect(&expected, 0, dy);
+        passed &= matches(expected);
+    }
+    clip.Restore();
+    passed &= matches(native);
+    clip.Move(island, native, -224, 0);
+    passed &= matches({1292, 1214, 1643, 1516});
+    const RECT replacement{60, 40, 380, 210};
+    passed &= install(replacement);
+    passed &= !appearance::ThumbnailClip::CanBind(island, native);
+    clip.Move(island, native, -300, 0);
+    clip.Restore();
+    passed &= matches(replacement);
+    DestroyWindow(island);
+    if (!passed) std::fprintf(stderr, "thumbnail region did not track translation or overwrote a new flyout\n");
+    return passed;
+}
+
 DWORD WINAPI IsolatedCanvasThread(void* desktop) {
     if (!SetThreadDesktop(static_cast<HDESK>(desktop))) {
         const DWORD error = GetLastError();
@@ -241,9 +300,11 @@ DWORD WINAPI IsolatedCanvasThread(void* desktop) {
     }
     using appearance::MotionAxis;
     return VisibleCanvasRoundTrip(MotionAxis::vertical, true) &&
+           VisibleCanvasRoundTrip(MotionAxis::vertical, false) &&
            VisibleCanvasRoundTrip(MotionAxis::horizontal, true) &&
            VisibleCanvasRoundTrip(MotionAxis::horizontal, false) &&
-           MovingClipRoundTrip(false) && MovingClipRoundTrip(true) && StickerKeepsGripClickable() ? 0 : 1;
+           MovingClipRoundTrip(false) && MovingClipRoundTrip(true) && StickerKeepsGripClickable() &&
+           ThumbnailClipRoundTrip() ? 0 : 1;
 }
 
 int IsolatedCanvasRoundTrip() {
@@ -276,6 +337,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "FAIL: %s\n", caseName);
         ++failures;
     };
+
+    using appearance::ClassifyConnection;
+    using appearance::Connection;
+    check(ClassifyConnection(0, false) == Connection::pending, "wait for XAML setup");
+    check(ClassifyConnection(0, true) == Connection::pending, "visuals alone do not finish XAML setup");
+    check(ClassifyConnection(1, false) == Connection::incomplete, "empty XAML session must not enable clipping");
+    check(ClassifyConnection(1, true) == Connection::ready, "a late taskbar background enables floating");
+    check(ClassifyConnection(static_cast<UINT_PTR>(E_FAIL), true) == Connection::failed, "ignore visuals on failed setup");
 
     const RECT screen{-2560, -1600, 0, 0};
     const RECT work{-2520, -1560, -20, -84};

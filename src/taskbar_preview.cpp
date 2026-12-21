@@ -3,6 +3,7 @@
 #include <ocidl.h>
 #undef GetCurrentTime
 #include "taskbar_preview.h"
+#include "thumbnail_clip.h"
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
@@ -32,7 +33,7 @@ bool ClassIs(HWND window, const wchar_t* expected) {
     return GetClassNameW(window, name, ARRAYSIZE(name)) && wcscmp(name, expected) == 0;
 }
 
-HWND FindSurface(HWND taskbar);
+HWND FindSurface(HWND taskbar, const RECT& nativeFrame);
 void QueuePreview(HWND control);
 
 xaml::FrameworkElement NamedChild(const xaml::FrameworkElement& parent, std::wstring_view name) {
@@ -56,8 +57,12 @@ struct PreviewThread {
     std::optional<winrt::Windows::Foundation::Numerics::float3> original;
     winrt::Windows::Foundation::Numerics::float3 applied{};
     std::optional<bool> opensBelow;
+    ThumbnailClip clip;
 
     void ResetPosition() noexcept {
+        clip.Restore();
+        if (surface && control) RemovePropW(control, surfaceProperty);
+        surface = nullptr;
         if (original) {
             try {
                 if (const auto carrier = canvas.get(); carrier && carrier.Translation() == applied)
@@ -78,15 +83,13 @@ struct PreviewThread {
         grid = {};
         layout = {};
         handle = 0;
-        surface = nullptr;
-        if (control) RemovePropW(control, surfaceProperty);
     }
 
     void Apply() noexcept try {
         const HWND taskbar = taskbarWindow.load();
         const LONG offset = appDisplacement.load();
         if (!taskbar || !offset) {
-            if (original) ResetPosition();
+            if (original || surface) ResetPosition();
             return;
         }
         const auto flyout = frame.get();
@@ -101,44 +104,53 @@ struct PreviewThread {
             canvas = winrt::make_weak(carrier);
             grid = winrt::make_weak(element);
         }
-        if (!surface || !IsWindow(surface)) {
-            surface = FindSurface(taskbar);
-            if (surface) SetPropW(control, surfaceProperty, surface);
-            else RemovePropW(control, surfaceProperty);
-        }
+        // Explorer also keeps hidden, unrelated islands of the same class.
+        // A cached handle can remain valid long after a flyout is dismissed.
+        if (surface && (!IsWindowVisible(surface) || !ClassIs(surface, islandClass))) ResetPosition();
         RECT dock{}, host{};
         MONITORINFO monitor{sizeof(monitor)};
-        if (!surface || !ReadDockBounds(taskbar, dock) ||
-            !GetWindowRect(surface, &host) ||
-            !GetMonitorInfoW(MonitorFromWindow(surface, MONITOR_DEFAULTTONEAREST), &monitor)) return;
-
-        const UINT dpi = GetDpiForWindow(surface);
+        if (!ReadDockBounds(taskbar, dock) ||
+            !GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONULL), &monitor)) return;
+        const UINT dpi = GetDpiForWindow(taskbar);
         const double scale = dpi / 96.0;
         const auto axis = OtherAxis(TaskbarAxis(dock));
         const bool sideways = axis == MotionAxis::horizontal;
         const auto nativeTranslation = carrier.Translation();
-        if (!original || nativeTranslation != applied) original = nativeTranslation;
+        const auto origin = original && nativeTranslation == applied ? *original : nativeTranslation;
         const auto canvasOffset = carrier.ActualOffset();
         const auto gridOffset = element.ActualOffset();
         const auto size = element.ActualSize();
         // These are arranged bounds, independent of the shell's thumbnail
         // animation and of the translation we applied on the previous frame.
         const auto shape = flyout.TransformToVisual(nullptr).TransformBounds({
-            canvasOffset.x + gridOffset.x + original->x, canvasOffset.y + gridOffset.y + original->y,
+            canvasOffset.x + gridOffset.x + origin.x, canvasOffset.y + gridOffset.y + origin.y,
             size.x, size.y});
         const LONG extent = std::lround((sideways ? shape.Width : shape.Height) * scale);
-        if (!dpi || extent <= 0 || extent >= AxisSize(host, axis)) return;
+        if (!dpi || extent <= 0) return;
+        const RECT nativeFrame{std::lround(shape.X * scale), std::lround(shape.Y * scale),
+                               std::lround((shape.X + shape.Width) * scale),
+                               std::lround((shape.Y + shape.Height) * scale)};
+        if (!surface) {
+            surface = FindSurface(taskbar, nativeFrame);
+            if (!surface) return;
+            SetPropW(control, surfaceProperty, surface);
+        }
+        if (!GetWindowRect(surface, &host) || extent >= AxisSize(host, axis)) return;
 
         RECT available{};
         if (!IntersectRect(&available, &host, &monitor.rcMonitor)) return;
         const bool nativeForward = Near(AxisStart(dock, axis), AxisStart(monitor.rcMonitor, axis));
         OffsetRect(&dock, sideways ? offset : 0, sideways ? 0 : offset);
-        if (!IsWindowVisible(surface)) opensBelow.reset();
+        if (!IsWindowVisible(surface)) {
+            ResetPosition();
+            return;
+        }
         const auto placement = PlacePopup(sideways ? TransposeRect(dock) : dock,
                                           sideways ? TransposeRect(available) : available,
                                           extent, MulDiv(8, dpi, 96), opensBelow.value_or(nativeForward));
         opensBelow = placement.below;
-        auto target = *original;
+        original = origin;
+        auto target = origin;
         auto& translation = sideways ? target.x : target.y;
         translation += static_cast<float>((placement.top - AxisStart(host, axis)) / scale -
                                           (sideways ? shape.X : shape.Y));
@@ -148,6 +160,8 @@ struct PreviewThread {
         } else {
             applied = nativeTranslation;
         }
+        clip.Move(surface, nativeFrame, std::lround((applied.x - original->x) * scale),
+                  std::lround((applied.y - original->y) * scale));
     } catch (const winrt::hresult_error&) {
         // A thumbnail can be removed while Explorer arranges its flyout.
     }
@@ -155,21 +169,19 @@ struct PreviewThread {
 
 thread_local PreviewThread preview;
 
-HWND FindSurface(HWND taskbar) {
+HWND FindSurface(HWND taskbar, const RECT& nativeFrame) {
     const HMONITOR monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONULL);
     if (!monitor) return nullptr;
     const DWORD explorer = GetCurrentProcessId();
-    HWND candidate = nullptr;
     // Explorer can host the native island window on a different thread from its XAML controls.
     for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, islandClass, nullptr));) {
         DWORD process = 0;
         GetWindowThreadProcessId(window, &process);
         if (process != explorer || MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor ||
             !FindWindowExW(window, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr)) continue;
-        if (IsWindowVisible(window)) return window;
-        if (!candidate) candidate = window;
+        if (ThumbnailClip::CanBind(window, nativeFrame)) return window;
     }
-    return candidate;
+    return nullptr;
 }
 
 LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
@@ -250,9 +262,14 @@ struct LegacyPreview {
 
 LegacyPreview legacy;
 
-void CALLBACK LegacyShown(HWINEVENTHOOK hook, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
-    if (hook != legacy.hook || object != OBJID_WINDOW || child != CHILDID_SELF ||
-        !ClassIs(window, legacyClass) || !IsWindowVisible(window)) return;
+void CALLBACK PreviewShown(HWINEVENTHOOK hook, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
+    if (hook != legacy.hook || object != OBJID_WINDOW || child != CHILDID_SELF) return;
+    if (ClassIs(window, islandClass)) {
+        // A pinned row can be stationary when the host becomes visible, after layout.
+        QueuePreview(previewControl.load());
+        return;
+    }
+    if (!ClassIs(window, legacyClass) || !IsWindowVisible(window)) return;
     const HWND bar = taskbarWindow.load();
     RECT dock{}, original{};
     if (!ReadDockBounds(bar, dock) || !GetWindowRect(window, &original)) return;
@@ -298,13 +315,13 @@ void FollowTaskbarThumbnails(HWND taskbar, LONG offset) {
         return;
     }
     if (!previousOffset) {
-        legacy.hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, LegacyShown,
+        legacy.hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, PreviewShown,
                                      GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
         for (HWND window = nullptr; (window = FindWindowExW(nullptr, window, legacyClass, nullptr));) {
             DWORD pid = 0;
             GetWindowThreadProcessId(window, &pid);
             if (pid == GetCurrentProcessId() && IsWindowVisible(window)) {
-                LegacyShown(legacy.hook, EVENT_OBJECT_SHOW, window, OBJID_WINDOW, CHILDID_SELF, 0, 0);
+                PreviewShown(legacy.hook, EVENT_OBJECT_SHOW, window, OBJID_WINDOW, CHILDID_SELF, 0, 0);
                 break;
             }
         }

@@ -10,8 +10,7 @@ Connection ReadConnection() {
     if (!control || !bar || GetWindowThreadProcessId(control, nullptr) != GetWindowThreadProcessId(bar, nullptr))
         return Connection::pending;
     const auto status = reinterpret_cast<UINT_PTR>(GetPropW(control, xamlStatusProperty));
-    if (status == 1) return Connection::ready;
-    return status ? Connection::failed : Connection::pending;
+    return ClassifyConnection(status, GetPropW(control, xamlBackgroundsProperty) != nullptr);
 }
 
 void RefreshLayout(HWND host) {

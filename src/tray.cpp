@@ -93,6 +93,8 @@ void Tray::UpdateTip() {
     else wcscpy_s(key, Localized(language_, L"快捷键不可用", L"Shortcut unavailable"));
     const wchar_t* status = Localized(language_, L"已禁用", L"disabled");
     if (applied) status = Localized(language_, L"已启用", L"enabled");
+    else if (enabled_ && connection == appearance::Connection::incomplete)
+        status = Localized(language_, L"任务栏连接不完整，请刷新", L"incomplete taskbar connection, try Refresh");
     else if (enabled_ && connection == appearance::Connection::failed)
         status = Localized(language_, L"任务栏未连接", L"taskbar connection failed");
     else if (enabled_) status = Localized(language_, L"正在连接任务栏", L"connecting to taskbar");
@@ -107,6 +109,17 @@ void Tray::SetEnabled(bool enabled) {
 void Tray::RefreshAppearanceStatus() {
     UpdateTip();
     Shell_NotifyIconW(NIM_MODIFY, &icon_);
+}
+
+void Tray::ShowIncompleteConnection() {
+    auto notice = icon_;
+    notice.uFlags = NIF_INFO;
+    notice.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+    wcscpy_s(notice.szInfoTitle, L"FullWinTB");
+    wcscpy_s(notice.szInfo, Localized(language_,
+        L"任务栏连接不完整，已暂停悬浮。请退出其他任务栏工具后点击“刷新”。若仍未恢复，请重启资源管理器。",
+        L"Floating is paused. Close other taskbar tools and choose Refresh. If the taskbar still won't connect, restart Windows Explorer."));
+    Shell_NotifyIconW(NIM_MODIFY, &notice);
 }
 
 void Tray::SetWindowIcon(HWND window) const {

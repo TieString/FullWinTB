@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
-project(FullWinTB VERSION 0.1.4 LANGUAGES CXX RC)
+project(FullWinTB VERSION 0.1.5 LANGUAGES CXX RC)
 # Use the existing Explorer component for updates confined to the EXE.
-set(FULLWINTB_APPEARANCE_VERSION 0.1.15)
+set(FULLWINTB_APPEARANCE_VERSION 0.1.19)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

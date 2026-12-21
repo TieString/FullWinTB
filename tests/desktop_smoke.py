@@ -5,6 +5,7 @@ from ctypes import wintypes as w
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -60,12 +61,27 @@ def physical_bounds(hwnd, visible_frame=False):
 
 def dock_bounds(hwnd):
     left, top, right, bottom = physical_bounds(hwnd)
+    width = c.c_ssize_t(user.GetPropW(hwnd, "FullWinTB.DockWidth") or 0).value
+    if width > 0:
+        left = right - width
+    elif width < 0:
+        right = left - width
     height = c.c_ssize_t(user.GetPropW(hwnd, "FullWinTB.DockHeight") or 0).value
     if height > 0:
         top = bottom - height
     elif height < 0:
         bottom = top - height
     return left, top, right, bottom
+
+
+def start_bounds(start):
+    # Explorer leaves the legacy Start child at (0, 0) on the cross axis
+    # of the canvas. The actual XAML button stays aligned to the dock.
+    left, top, right, bottom = physical_bounds(start)
+    tray = user.GetAncestor(w.HWND(start), 2)
+    x, y, _, _ = physical_bounds(tray)
+    dx, dy, _, _ = dock_bounds(tray)
+    return left + dx - x, top + dy - y, right + dx - x, bottom + dy - y
 
 
 def work_area():
@@ -182,18 +198,33 @@ def taskbar_is_light():
 
 
 def ink_preference():
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\FullWinTB") as key:
-            return winreg.QueryValueEx(key, "TaskbarInk")[0]
-    except FileNotFoundError:
-        return 0
+    return setting("TaskbarInk", 3)
+
+
+def setting(name, default):
+    for app in ("FullWinTB", "AuraBar"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software\\" + app) as key:
+                return winreg.QueryValueEx(key, name)[0]
+        except FileNotFoundError:
+            continue
+    return default
+
+
+def appearance_controller():
+    cmake = Path(__file__).resolve().parents[1] / "CMakeLists.txt"
+    version = re.search(r"set\(FULLWINTB_APPEARANCE_VERSION\s+([\d.]+)\)", cmake.read_text(encoding="utf-8"))
+    if not version:
+        raise RuntimeError("Missing FullWinTB appearance protocol version")
+    return user.FindWindowExW(w.HWND(-3), None, "FullWinTB.TaskbarAppearance.v" + version[1], None)
 
 
 def gap_near_tray(bar, start, tray):
     left, top, _, bottom = physical_bounds(bar)
     start_x = physical_bounds(start)[0] - left
     tray_x = physical_bounds(tray)[0] - left
-    y = (bottom - top) // 2
+    dock = dock_bounds(bar)
+    y = (dock[1] + dock[3]) // 2 - top
     region = gdi.CreateRectRgn(0, 0, 0, 0)
     try:
         if not user.GetWindowRgn(bar, w.HRGN(region)):
@@ -213,7 +244,7 @@ def gap_near_tray(bar, start, tray):
 
 
 def glyph_pixels(bar):
-    _, top, right, bottom = physical_bounds(bar)
+    _, top, right, bottom = dock_bounds(bar)
     dc = user.GetDC(None)
     white = black = 0
     try:
@@ -255,38 +286,92 @@ def click_taskbar(tray, point, right=False):
     return True
 
 
+def check_stationary_tray(tray, before, after, check):
+    # The tray can inherit a parent translation even when its reported offset is zero.
+    names = [k for k in ("overflow", "clock", "weixin") if k in before]
+    check("Tray controls stay at their original positions and remain inside the hit area",
+          names and all(k in after and root_at(*after[k]) == tray and
+                        max(abs(a - b) for a, b in zip(before[k], after[k])) <= 2 for k in names),
+          {k: (before[k], after.get(k)) for k in names})
+
+
+def check_horizontal_movement(tray, host, check):
+    direction = setting("MotionAxis", 0)
+    cursor = w.POINT()
+    user.GetCursorPos(c.byref(cursor))
+
+    def app_offset():
+        return c.c_ssize_t(user.GetPropW(tray, "FullWinTB.AppsOffsetX") or 0).value
+
+    try:
+        user.PostMessageW(host, 0x111, 209, 0)
+        user.PostMessageW(host, 0x111, 208, 0)
+        time.sleep(.35)
+        before = taskbar_points()
+        point = before.get("main")
+        if not point or root_at(*point) != tray:
+            check("Horizontal test fixture is on the taskbar", False)
+            return
+        user.SetCursorPos(*point)
+        time.sleep(.06)
+        user.mouse_event(0x0800, 0, 0, 240, 0)
+        moved = wait_for(lambda: abs(app_offset()) > 4, .8)
+        check("The application group moves horizontally", moved, app_offset())
+        if not moved:
+            return
+        time.sleep(.45)
+        after = taskbar_points()
+        offset = app_offset()
+        check("The actual app button follows the horizontal offset",
+              "main" in after and offset and abs(after["main"][0] - point[0] - offset) <= 2
+              and root_at(*after["main"]) == tray, (point, after.get("main"), offset))
+        check_stationary_tray(tray, before, after, check)
+    finally:
+        user.PostMessageW(host, 0x111, 208, 0)
+        check("Horizontal reset clears the displacement", wait_for(lambda: not app_offset()))
+        user.PostMessageW(host, 0x111, 210 if direction == 1 else 209, 0)
+        user.SetCursorPos(cursor.x, cursor.y)
+
+
 def check_vertical_movement(tray, host, main, check):
     dock = dock_bounds(tray)
     original_frame = physical_bounds(main, True)
     original_work = work_area()
     bridge = user.FindWindowExW(tray, None, "Windows.UI.Composition.DesktopWindowContentBridge", None)
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\FullWinTB") as key:
-            direction = winreg.QueryValueEx(key, "MotionAxis")[0]
-    except FileNotFoundError:
-        direction = 0
+    direction = setting("MotionAxis", 0)
     cursor = w.POINT()
     user.GetCursorPos(c.byref(cursor))
 
     def app_offset():
-        return c.c_ssize_t(user.GetPropW(tray, "FullWinTB.AppsOffset") or 0).value
+        return c.c_ssize_t(user.GetPropW(tray, "FullWinTB.AppsOffsetY") or 0).value
 
     try:
         user.PostMessageW(host, 0x111, 210, 0)
         user.PostMessageW(host, 0x111, 208, 0)
         time.sleep(.35)
-        point = taskbar_points().get("main")
+        before = taskbar_points()
+        point = before.get("main")
         enabled = point and root_at(*point) == tray
+        viewport = physical_bounds(tray)
+        start = user.FindWindowExW(tray, None, "Start", None)
+        if start:
+            center = start_point(start)
+            check("The docked Start point matches the actual XAML button and receives input",
+                  "start" in before and max(abs(a - b) for a, b in zip(center, before["start"])) <= 3 and
+                  root_at(*center) == tray, (center, before.get("start")))
+        check("The motion viewport is ready before the first vertical input",
+              viewport != dock and physical_bounds(bridge) == viewport, (viewport, dock))
         if enabled:
             user.SetCursorPos(*point)
             time.sleep(.06)
             wheel = -240 if dock[1] <= original_work[1] + 2 else 240
             user.mouse_event(0x0800, 0, 0, w.DWORD(wheel), 0)
         moved = enabled and wait_for(lambda: abs(app_offset()) > 24, .7)
-        check("The vertical viewport opens with the native window region installed", moved, app_offset())
+        check("The vertical gesture moves icons inside the existing viewport", moved, app_offset())
         if not moved:
             return
-        viewport = physical_bounds(tray)
+        check("The first movement leaves the taskbar and XAML window origins unchanged",
+              physical_bounds(tray) == viewport and physical_bounds(bridge) == viewport)
 
         time.sleep(.2)
         latch = next((h for h in top_level_windows() if visible(h) and
@@ -294,22 +379,39 @@ def check_vertical_movement(tray, host, main, check):
         if latch:
             left, top, right, bottom = physical_bounds(latch)
             dpi = user.GetDpiForWindow(w.HWND(latch))
-            check("The slim sticker keeps its transparent corner clickable",
-                  bottom - top == (24 * dpi + 48) // 96 and right - left == (38 * dpi + 48) // 96 and
+            check("The sticker accepts clicks on paper and passes through transparent corners",
+                  bottom - top == (50 * dpi + 48) // 96 and right - left == (66 * dpi + 48) // 96 and
                   root_at(left, top) != latch and root_at(*start_point(latch)) == latch)
         check("The vertical sticker accepts clicks", latch and click_taskbar(latch, start_point(latch)))
-        displaced = taskbar_points().get("main")
+        # Staying on the old button can open a transparent Explorer flyout
+        # over the moved row. Measure the taskbar after leaving the flyout.
+        # Send a motion event to dismiss the hover, even if several cursor
+        # position changes around the click were coalesced by Windows.
+        x, y = start_point(main)
+        left, top, width, height = (user.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+        user.mouse_event(0xC001, ((x - left) * 65536 + 32768) // width,
+                         ((y - top) * 65536 + 32768) // height, 0, 0)
+        after = taskbar_points()
+        check_stationary_tray(tray, before, after, check)
+        displaced = after.get("main")
         offset = app_offset()
+        if displaced and class_name(root_at(*displaced)) == "XamlExplorerHostIslandWindow":
+            # WindowFromPoint can still see the dismissing thumbnail island.
+            # A flyout that persists must fail both hit testing and pixel sampling.
+            wait_for(lambda: root_at(*displaced) == tray, 1.5)
         check("The real app button and its hit area move together",
               displaced and offset and abs(displaced[1] - point[1] - offset) <= 2 and
-              root_at(*displaced) == tray and root_at(*point) == main, (point, displaced, offset))
+              root_at(*displaced) == tray and root_at(*point) == main,
+              (point, displaced, offset, class_name(root_at(*point)),
+               class_name(root_at(*displaced)) if displaced else None))
         row = dock[1] + offset
         background = desktop_pixel(point[0], row - 4)
         samples = [desktop_pixel(point[0] + x, row + y)
                    for x in (-33, -24, 24, 33) for y in (3, 5, 7)
                    if root_at(point[0] + x, row + y) == tray]
         check("The shifted app strip shows the background through its gaps",
-              len(samples) >= 6 and samples.count(background) >= len(samples) / 2)
+              len(samples) >= 6 and samples.count(background) >= len(samples) / 2,
+              (samples.count(background), len(samples)))
         check("Raising the taskbar preserves the maximized window and work area",
               physical_bounds(main, True) == original_frame and work_area() == original_work)
         if latch and visible(latch):
@@ -331,7 +433,8 @@ def class_name(window):
 
 
 def start_point(start):
-    left, top, right, bottom = physical_bounds(start)
+    bounds = start_bounds if class_name(start) == "Start" else physical_bounds
+    left, top, right, bottom = bounds(start)
     return (left + right) // 2, (top + bottom) // 2
 
 
@@ -492,6 +595,7 @@ def run(args):
         time.sleep(.3)
 
     baseline = work_area()
+    wanted_enabled = bool(setting("Enabled", 1))
     light_theme = taskbar_is_light()
     wanted_ink = ink_preference()
     tray = user.FindWindowW("Shell_TrayWnd", None)
@@ -508,18 +612,20 @@ def run(args):
         original = physical_bounds(main)
         start = user.FindWindowExW(tray, None, "Start", None)
         user.PostMessageW(host, 0x111, 204, 0)
-        user.PostMessageW(host, 0x111, 200, 0)
+        if not wanted_enabled:
+            user.PostMessageW(host, 0x111, 200, 0)
         check("Restored window keeps its bounds", wait_for(lambda: work_area()[3] == tray_bottom)
               and physical_bounds(main) == original)
         user.PostMessageW(main, 0x112, 0xF030, 0)
         check("Native maximize reaches the monitor edge",
               wait_for(lambda: user.IsZoomed(main) and physical_bounds(main, True)[3] == tray_bottom))
-        control = wait_for(lambda: user.FindWindowExW(w.HWND(-3), None,
-                                                      "FullWinTB.TaskbarAppearance.v0.1.0", None))
+        control = wait_for(appearance_controller)
         check("The primary taskbar keeps its topmost band", control and
               wait_for(lambda: user.GetPropW(tray, "FullWinTB.LayerAttached")))
         if not wait_for(lambda: user.GetForegroundWindow() == main):
             raise RuntimeError("The test window did not become active")
+        if args.horizontal:
+            check_horizontal_movement(tray, host, check)
         if args.vertical:
             check_vertical_movement(tray, host, main, check)
 
@@ -584,7 +690,7 @@ def run(args):
             user.PostMessageW(light, 0x112, 0xF120, 0)
 
             def anchor_sample():
-                left, top, right, bottom = physical_bounds(start)
+                left, top, right, bottom = start_bounds(start)
                 y = (top + bottom) // 2
                 right_edge = physical_bounds(rebar)[2] - 2 if rebar else right - 2
                 indices = (left + 2, right - 2, right_edge)
@@ -677,7 +783,7 @@ def run(args):
         user.PostMessageW(host, 0x111, 204, 0)
         if start:
             user.PostMessageW(main, 0x8003, 1, 0)
-            x, top, _, _ = physical_bounds(start)
+            x, top, _, _ = start_bounds(start)
             x += 8
             y = top + 8
             ready = wait_for(lambda: root_at(x, y - 108) == main and root_at(x, y) == tray)
@@ -716,18 +822,24 @@ def run(args):
                 if not capture: continue
                 name = process_name(capture)
                 seen.add(name)
-                x, y, _, _ = physical_bounds(start)
+                x, y, _, _ = start_bounds(start)
                 check(name + " capture does not leave the native taskbar on top",
                       wait_for(lambda: window_process(root_at(x + 15, y + 20)) == window_process(capture)
                                and (not visible(tray) or above(capture, tray))))
+                # A messenger's overlay can cover the screen before it accepts Escape.
+                wait_for(lambda: window_process(user.GetForegroundWindow()) == window_process(capture), .75)
+                time.sleep(.25)
                 cancel_snip(capture)
-                wait_for(lambda: not visible(capture))
+                if not wait_for(lambda: not visible(capture)):
+                    check(name + " capture overlay accepted Escape", False)
+                    break
                 check(name + " capture cancellation restores the taskbar",
-                      wait_for(lambda: user.IsWindowVisible(tray) and above(tray, main)))
+                      wait_for(lambda: visible(tray) and above(tray, main) and
+                               root_at(*start_point(start)) == tray))
                 capture = None
             print("Captured messenger clients", sorted(seen), flush=True)
 
-        if args.snipping:
+        if args.snipping and not visible(capture):
             if snip_window():
                 raise RuntimeError("Close the existing screenshot overlay before this test")
             result = shell.ShellExecuteW(None, "open", "ms-screenclip:", None, None, 1)
@@ -745,8 +857,9 @@ def run(args):
                       window_process(root_at(start_x, tray_bottom - 23)) == window_process(capture))
                 cancel_snip(capture)
                 check("Capture overlay cancels", wait_for(lambda: not snip_window()))
+                # The capture host can add a taskbar button and move Start.
                 restored = wait_for(lambda: visible(tray) and above(tray, main) and
-                                    root_at(start_x, tray_bottom - 23) == tray)
+                                    root_at(*start_point(start)) == tray)
                 if not restored:
                     foreground = user.GetForegroundWindow()
                     print("Focus after snipping", class_name(foreground), "test window",
@@ -760,6 +873,8 @@ def run(args):
             cancel_snip(capture)
         if host and process.poll() is None:
             user.PostMessageW(host, 0x111, 204 + wanted_ink, 0)
+            if bool(setting("Enabled", 1)) != wanted_enabled:
+                user.PostMessageW(host, 0x111, 200, 0)
         for child, window in children:
             if window and child.poll() is None:
                 user.PostMessageW(window, 0x10, 0, 0)
@@ -780,6 +895,7 @@ if __name__ == "__main__":
     parser.add_argument("--replace-running", action="store_true")
     parser.add_argument("--snipping", action="store_true")
     parser.add_argument("--messengers", action="store_true")
+    parser.add_argument("--horizontal", action="store_true")
     parser.add_argument("--vertical", action="store_true")
     args = parser.parse_args()
     if args.fixture:

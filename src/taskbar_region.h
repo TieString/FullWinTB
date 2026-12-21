@@ -42,6 +42,9 @@ public:
     // Returns true while a narrower region still needs a stability check.
     bool Update(const TaskbarLayout& layout, IconOffsets offsets, bool immediate = false);
     bool Place(const TaskbarLayout& layout, IconOffsets offsets, bool animated, IconSlices slices = {});
+    // Stage the current screen-space clip before moving the window origin.
+    // Follow with Rebase on the actual bounds, including on resize failure.
+    bool StageExpansion(const RECT& viewport);
     bool Rebase(const TaskbarLayout& layout, IconOffsets offsets, IconSlices slices = {});
     bool FinishMotion();
     bool MotionPending() const { return motionRegion_ != nullptr; }

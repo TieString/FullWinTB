@@ -46,7 +46,10 @@ public:
         fullwintb::appearance::SetWheelAxis(window, tray_.WheelAxis());
         fullwintb::appearance::SetMotionSettings(window, tray_.Motion());
         fullwintb::appearance::SetReturnStyle(window, tray_.ReturnStyle());
-        if (fullwintb::Tray::EnableOnLaunch()) tray_.SetEnabled(overlay_.Start(window));
+        if (fullwintb::Tray::EnableOnLaunch()) {
+            tray_.SetEnabled(overlay_.Start(window));
+            CheckConnection(window);
+        }
 
         MSG msg{};
         int result = 0;
@@ -59,6 +62,27 @@ public:
     }
 
 private:
+    static constexpr UINT_PTR connectionTimer = 5;
+
+    void CheckConnection(HWND window, bool retry = false) {
+        using namespace fullwintb::appearance;
+        KillTimer(window, connectionTimer);
+        if (!retry) connectionRetries_ = 0;
+        if (!overlay_.Enabled()) return;
+
+        const auto connection = ReadConnection();
+        // The setup message can precede the first visual callback. Give Explorer
+        // time to attach without repeatedly updating the notification icon.
+        if (connection == Connection::incomplete && connectionRetries_ < 10 &&
+            SetTimer(window, connectionTimer, 200, nullptr)) {
+            ++connectionRetries_;
+            return;
+        }
+        if (connection == Connection::ready) overlay_.Refresh(true);
+        tray_.RefreshAppearanceStatus();
+        if (connection == Connection::incomplete) tray_.ShowIncompleteConnection();
+    }
+
     static LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lp);
@@ -72,6 +96,7 @@ private:
         if (taskbarCreated_ && msg == taskbarCreated_) {
             tray_.Recreate();
             overlay_.ShellRestarted();
+            CheckConnection(window);
             return 0;
         }
         switch (msg) {
@@ -95,9 +120,7 @@ private:
             overlay_.OnAppBar(wp);
             return 0;
         case fullwintb::appearance::connectionChanged:
-            if (fullwintb::appearance::ReadConnection() == fullwintb::appearance::Connection::ready)
-                overlay_.Refresh(true);
-            tray_.RefreshAppearanceStatus();
+            CheckConnection(window);
             return 0;
         case WM_WTSSESSION_CHANGE:
             if (wp == WTS_SESSION_LOCK) overlay_.SessionLocked();
@@ -114,7 +137,8 @@ private:
             }
             return 0;
         case WM_TIMER:
-            if (wp == fullwintb::Overlay::updateTimer || wp == fullwintb::Overlay::settleTimer ||
+            if (wp == connectionTimer) CheckConnection(window, true);
+            else if (wp == fullwintb::Overlay::updateTimer || wp == fullwintb::Overlay::settleTimer ||
                 wp == fullwintb::Overlay::inkTimer || wp == fullwintb::Overlay::resumeTimer)
                 overlay_.OnTimer(wp);
             return 0;
@@ -122,6 +146,7 @@ private:
             if (wp) DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+            KillTimer(window, connectionTimer);
             if (sessionNotification_) WTSUnRegisterSessionNotification(window);
             overlay_.Stop();
             tray_.Stop();
@@ -140,11 +165,12 @@ private:
                 MessageBoxW(window, fullwintb::Localized(tray_.Language(), L"无法监听窗口变化。",
                             L"Could not monitor window changes."), L"FullWinTB", MB_OK | MB_ICONWARNING);
             tray_.SetEnabled(overlay_.Enabled());
+            CheckConnection(window);
             tray_.SaveEnabled();
             break;
         case fullwintb::Tray::refresh:
-            overlay_.Refresh(true);
             overlay_.UpdateAppearance();
+            CheckConnection(window);
             break;
         case fullwintb::Tray::resetIcons:
             fullwintb::appearance::ResetIcons(window);
@@ -177,6 +203,7 @@ private:
     fullwintb::Overlay overlay_;
     fullwintb::Tray tray_;
     UINT taskbarCreated_ = 0;
+    unsigned connectionRetries_ = 0;
     bool sessionNotification_ = false;
     bool trayMenuOpen_ = false;
 };

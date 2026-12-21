@@ -53,7 +53,9 @@
 
 锁屏时暂停悬浮手势和窗口调整。桌面布局仍有效时，固定的图标组会留在贴住的位置。若解锁时需要重建布局，且屏幕尺寸、任务栏边缘及缩放相同，FullWinTB 会先恢复固定位置，再显示任务栏。
 
-从 AuraBar 升级时，先退出旧程序，再启动 FullWinTB。旧设置会自动读入。如果退出旧任务栏美化工具后透明效果仍无法启用，重启资源管理器可以重新建立外观连接。
+从 AuraBar 升级时，先退出旧程序，再启动 FullWinTB。旧设置会自动读入。
+
+如果托盘提示「任务栏连接不完整」，FullWinTB 会暂缓悬浮，避免图标被裁掉。请先退出其他任务栏美化工具，点击 FullWinTB 托盘菜单中的「刷新」。若仍无法恢复，请重启 Windows 资源管理器。
 
 ## 构建
 
@@ -65,8 +67,8 @@ ctest --test-dir build-out --output-on-failure
 cmake --install build-out --prefix dist --config Release
 ```
 
-需要检查实际 Win32 窗口和 Windows 截图遮罩时，可运行桌面回归。它会短暂打开专用窗口和截图遮罩。
+在底部任务栏上验证两个图标组独立移动、Win32 窗口和 Windows 截图遮罩时，可运行桌面回归。它会移动鼠标，短暂打开专用窗口和截图遮罩。
 
 ```powershell
-python .\tests\desktop_smoke.py --binary .\dist\FullWinTB.exe --snipping --vertical
+python .\tests\desktop_smoke.py --binary .\dist\FullWinTB.exe --snipping --horizontal --vertical
 ```

@@ -16,6 +16,7 @@ inline constexpr wchar_t motionSettingsMessage[] = L"FullWinTB.TaskbarAppearance
 inline constexpr wchar_t hostClass[] = L"FullWinTB.Window";
 inline constexpr UINT connectionChanged = WM_APP + 3;
 inline constexpr wchar_t xamlStatusProperty[] = L"FullWinTB.XamlStatus";
+inline constexpr wchar_t xamlBackgroundsProperty[] = L"FullWinTB.XamlBackgrounds";
 inline constexpr wchar_t requestedMode[] = L"FullWinTB.RequestedAppearance";
 inline constexpr wchar_t requestedMotionAxis[] = L"FullWinTB.RequestedMotionAxis";
 inline constexpr wchar_t requestedReturnStyle[] = L"FullWinTB.RequestedReturnStyle";
@@ -38,7 +39,14 @@ inline constexpr UINT iconInkShift = 8;
 enum class Ink : UINT { system, white, black, automatic };
 enum class LayerMode : UINT { native, floating, covered, suspended };
 enum class MotionAxis : UINT { horizontal, vertical };
-enum class Connection { pending, ready, failed };
+enum class Connection { pending, ready, incomplete, failed };
+
+// A successful diagnostics handshake can still deliver no taskbar visuals.
+// In that case moving/clipping the native window would move both groups.
+inline constexpr Connection ClassifyConnection(UINT_PTR status, bool seenBackground) {
+    if (status == 1) return seenBackground ? Connection::ready : Connection::incomplete;
+    return status ? Connection::failed : Connection::pending;
+}
 
 inline constexpr MotionAxis OtherAxis(MotionAxis axis) {
     return axis == MotionAxis::horizontal ? MotionAxis::vertical : MotionAxis::horizontal;

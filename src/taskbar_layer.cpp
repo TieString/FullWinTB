@@ -125,7 +125,8 @@ bool TaskbarLayer::SizeCanvas(const RECT& rectangle) {
     const bool resized = SetWindowPos(bar_, nullptr, rectangle.left, rectangle.top, width, height, flags) &&
         SetWindowPos(bridge_, nullptr, 0, 0, width, height, flags);
     sizingCanvas_ = false;
-    if (resized) RedrawWindow(bridge_, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_NOCHILDREN);
+    if (resized)
+        RedrawWindow(bridge_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_NOCHILDREN);
     return resized;
 }
 

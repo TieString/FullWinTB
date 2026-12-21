@@ -262,6 +262,7 @@ struct AppearanceState {
     std::optional<appearance::IconGroup> peeling;
     Grip grip;
     MotionClock::time_point lastMotionFrame;
+    winrt::event_token prepareRendering{};
     winrt::event_token rendering{};
     bool renderingRequested = false;
     bool motionFrameQueued = false;
@@ -502,6 +503,11 @@ void StopRendering() {
     state.lastMotionFrame = {};
 }
 
+void CancelCanvasPreparation() {
+    if (state.prepareRendering)
+        xaml::Media::CompositionTarget::Rendering(std::exchange(state.prepareRendering, {}));
+}
+
 bool CanArmFromStartDrag() {
     return state.layerMode == appearance::LayerMode::floating && state.grip.phase == GripPhase::dragging &&
         state.grip.group == appearance::IconGroup::apps && !state.appsMotion.Pinned();
@@ -530,6 +536,7 @@ void EndIconWheel() {
 }
 
 void PauseMotion() {
+    CancelCanvasPreparation();
     appearance::FollowTaskbarThumbnails(nullptr, 0);
     appearance::FollowTrayOverflow(nullptr, {}, 0, 0);
     EndGrip();
@@ -601,23 +608,23 @@ bool PrepareCrossAxisTarget(LONG wanted, LONG& target) {
     const LONG room = appearance::AxisSize(monitor.rcMonitor, axis) - thickness;
     if (room <= 0) return false;
     target = atStart ? std::clamp(wanted, 0L, room) : std::clamp(wanted, -room, 0L);
-    const LONG extent = appearance::AxisSize(layout.bounds, axis) - thickness;
-    if (open && std::abs(target) <= extent) return true;
-    if (!target || !state.region.OwnsCurrent()) return false;
-    const LONG headroom = MulDiv(24, layout.dpi, 96);
-    const LONG initial = MulDiv(116, layout.dpi, 96);
-    // A side-docked XAML island can miss frames while its surface resizes.
-    // Prepare enough room for the full travel once, then only move the clips.
-    const LONG travel = layout.Axis() == MotionAxis::vertical ? room :
-        std::min(room, std::max({initial, extent * 2, std::abs(target) + headroom}));
-    const double size = thickness * 96.0 / layout.dpi;
-    if ((!open && (!state.apps.SetThickness(size, axis, atStart) ||
-                   !state.notification.SetThickness(size, axis, atStart))) ||
-        !state.layer.EnsureCanvas(travel, axis, atStart)) {
-        if (!open || CanvasLost() || !state.layer.CanvasOpen()) RestoreIcons();
+    // Keep one coordinate system throughout the gesture, including fast drags
+    // and the return. Resizing the XAML island mid-frame can flash both strips.
+    RECT viewport = layout.dock;
+    appearance::AxisStart(viewport, axis) = appearance::AxisStart(monitor.rcMonitor, axis);
+    appearance::AxisEnd(viewport, axis) = appearance::AxisEnd(monitor.rcMonitor, axis);
+    if (open && fullwintb::SameRect(layout.bounds, viewport)) return true;
+    if (open) {
+        RestoreIcons();
         return false;
     }
-    if (!GetWindowRect(layout.bar, &layout.bounds) ||
+    if (!target || !state.region.OwnsCurrent() || FindWindowW(L"Shell_SecondaryTrayWnd", nullptr)) return false;
+    const double size = thickness * 96.0 / layout.dpi;
+    if (!state.apps.SetThickness(size, axis, atStart) ||
+        !state.notification.SetThickness(size, axis, atStart) ||
+        !state.region.StageExpansion(viewport) ||
+        !state.layer.EnsureCanvas(room, axis, atStart) ||
+        !GetWindowRect(layout.bar, &layout.bounds) || !fullwintb::SameRect(layout.bounds, viewport) ||
         !state.region.Rebase(layout, state.offsets, WaveSlices(state.offsets, false))) {
         RestoreIcons();
         return false;
@@ -626,12 +633,38 @@ bool PrepareCrossAxisTarget(LONG wanted, LONG& target) {
     return true;
 }
 
-void PrepareSideDockCanvas() {
+void PrepareMotionCanvas() {
     const auto& layout = state.layout;
-    if (layout.Axis() != MotionAxis::vertical || state.layer.CanvasOpen() ||
-        !state.region.Installed() || !state.apps.frame.get() || !state.notification.frame.get()) return;
+    if (!state.enabled || state.highContrast || state.layerMode != appearance::LayerMode::floating ||
+        state.suspendedPins || state.peeling || NeedsMotionFrame() ||
+        state.layer.CanvasOpen() || !state.region.Installed() ||
+        !state.apps.frame.get() || !state.notification.frame.get()) return;
+    const auto across = appearance::OtherAxis(layout.Axis());
+    const bool atStart = appearance::AxisStart(layout.dock, across) == appearance::AxisStart(layout.monitor, across);
     LONG target = 0;
-    if (PrepareCrossAxisTarget(layout.dock.left == layout.monitor.left ? 1 : -1, target)) FollowPopups();
+    if (!PrepareCrossAxisTarget(atStart ? 1 : -1, target)) return;
+    // The Win32 region has changed synchronously. Arrange the island now so
+    // the compositor doesn't present the old alignment in the new viewport.
+    try {
+        if (const auto root = state.apps.frame.get()) root.UpdateLayout();
+    } catch (const winrt::hresult_error&) {
+        // Explorer can rebuild the visual tree as the display changes.
+    }
+    FollowPopups();
+}
+
+void ScheduleCanvasPreparation() {
+    if (state.prepareRendering || state.layer.CanvasOpen() || !state.region.Installed()) return;
+    // Stage the new clip and align both frames during the same XAML render
+    // pass. A resize from the layout worker's message can miss that pass.
+    try {
+        state.prepareRendering = xaml::Media::CompositionTarget::Rendering([](const auto&, const auto&) {
+            CancelCanvasPreparation();
+            PrepareMotionCanvas();
+        });
+    } catch (const winrt::hresult_error&) {
+        PrepareMotionCanvas();
+    }
 }
 
 RECT StartDisplayBounds() {
@@ -1575,7 +1608,7 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
     }
     if (message == resetIcons) {
         if (reinterpret_cast<HWND>(wp) == state.host) {
-            RestoreIcons(state.layout.Axis() == MotionAxis::vertical);
+            RestoreIcons(true);
             FinishPinRecovery();
         }
         return 0;
@@ -1700,7 +1733,7 @@ LRESULT CALLBACK AppearanceProc(HWND window, UINT message, WPARAM wp, LPARAM lp)
             }
             const bool hadRegion = state.region.Installed();
             settling = state.region.Update(state.layout, state.offsets);
-            if (!hadRegion && !settling) PrepareSideDockCanvas();
+            if (!hadRegion && !settling) ScheduleCanvasPreparation();
             if (AwaitingReturn()) QueueMotion(GetTickCount64());
         }
         if (settling || dirty)
@@ -1849,7 +1882,7 @@ struct VisualObserver : winrt::implements<VisualObserver, IVisualTreeServiceCall
                     const bool transparent = TransparentBackgroundEnabled();
                     WatchFill(entries.back(), transparent);
                     entries.back().Apply(transparent);
-                    SetPropW(state.control, L"FullWinTB.XamlBackgrounds",
+                    SetPropW(state.control, appearance::xamlBackgroundsProperty,
                              reinterpret_cast<HANDLE>(entries.size()));
                     if (!state.apps.frame.get() && winrt::get_class_name(frame) == L"Taskbar.TaskbarFrame") {
                         state.apps.frame = winrt::make_weak(frame);
@@ -1857,6 +1890,9 @@ struct VisualObserver : winrt::implements<VisualObserver, IVisualTreeServiceCall
                         state.apps.wheel = {};
                         WatchLayout();
                     }
+                    // Diagnostics may complete before the first taskbar visual arrives.
+                    if (entries.size() == 1 && state.connected && state.host)
+                        PostMessageW(state.host, appearance::connectionChanged, 0, 0);
                 }
             }
         }

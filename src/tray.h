@@ -21,6 +21,7 @@ public:
     void Recreate();
     void SetEnabled(bool enabled);
     void RefreshAppearanceStatus();
+    void ShowIncompleteConnection();
     void SetWindowIcon(HWND window) const;
     static bool EnableOnLaunch();
     static UiLanguage LoadLanguage();

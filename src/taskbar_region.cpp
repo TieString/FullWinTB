@@ -227,6 +227,20 @@ bool TaskbarRegion::Place(const TaskbarLayout& layout, IconOffsets offsets, bool
     return true;
 }
 
+bool TaskbarRegion::StageExpansion(const RECT& viewport) {
+    RECT actual{}, intersection{};
+    if (!OwnsCurrent() || !GetWindowRect(bar_, &actual) || !SameRect(actual, bounds_) ||
+        !IntersectRect(&intersection, &bounds_, &viewport) || !SameRect(intersection, bounds_)) return false;
+    const LONG dx = bounds_.left - viewport.left;
+    const LONG dy = bounds_.top - viewport.top;
+    if (!dx && !dy) return true;
+    // SetWindowPos moves a window-relative region with its window immediately.
+    // Until the bridge catches up, an unadjusted mask exposes a second dock at
+    // the new origin. Preserve holes and the stationary group in the same write.
+    auto staged = CopyRegion(applied_);
+    return staged && OffsetRgn(staged.get(), dx, dy) != ERROR && ApplyRegion(bar_, staged, applied_, true);
+}
+
 bool TaskbarRegion::Rebase(const TaskbarLayout& layout, IconOffsets offsets, IconSlices slices) {
     RECT actual{};
     if (layout.bar != bar_ || !GetWindowRect(bar_, &actual) || !SameRect(layout.bounds, actual) ||

@@ -7,7 +7,7 @@
 <p align="center">FullWinTB 让 Windows 最大化窗口延伸到任务栏后面，让原生任务栏图标和系统托盘显示在窗口前面。</p>
 
 <p align="center">
-  <a href="https://github.com/TieString/FullWinTB/releases/latest/download/FullWinTB.exe"><kbd>下载 FullWinTB.exe</kbd></a>
+  <a href="https://github.com/TieString/FullWinTB/releases/download/v0.1.5/FullWinTB_0.1.5.exe"><kbd>下载 FullWinTB_0.1.5.exe</kbd></a>
 </p>
 
 ## 截图
@@ -18,9 +18,9 @@
 
 ## 使用
 
-适用于 Windows 11 x64。从 [GitHub Releases](https://github.com/TieString/FullWinTB/releases/latest) 下载 `FullWinTB.exe`。
+适用于 Windows 11 x64。点击上方按钮直接下载，或从 [GitHub Releases](https://github.com/TieString/FullWinTB/releases/latest) 获取最新版。
 
-1. 双击 `FullWinTB.exe` 即可运行。程序会在用户目录的 `%LOCALAPPDATA%\FullWinTB\Components` 中准备内嵌的 Explorer 组件。
+1. 双击下载的 EXE 文件即可运行。程序会在用户目录的 `%LOCALAPPDATA%\FullWinTB\Components` 中准备内嵌的 Explorer 组件。
 2. 首次打开即启用 FullWinTB，之后启动时恢复上次选择的启用或禁用状态。托盘菜单提供启用或禁用、刷新、设置和退出。默认快捷键 `Alt+Shift+A` 可以切换启用状态，也可以从设置中更换快捷键。
 3. 任务栏背景保持透明。默认的「自动黑白配色」分别根据通知区和应用图标区的背景亮度，调整文字和透明底黑白单色图标。明暗混杂时沿用当前配色。设置中也可以选固定白字、固定黑字或跟随系统。切换配色时，窗口和缩略图边框保留原有主题。
 4. 普通最大化时任务栏继续浮动。应用进入占满屏幕客户区的全屏模式时，任务栏让出该屏，退出全屏或切换到窗口模式的应用后恢复。识别到 Windows、微信或 QQ 等应用的全屏截图遮罩时，实时任务栏也会暂时隐藏。
